@@ -32,7 +32,7 @@ if (-not $dir -or -not (Test-Path (Join-Path $dir 'cysd.exe'))) {
 }
 $cysd = Join-Path $dir 'cysd.exe'
 $app = Join-Path $dir 'cys-app.exe'
-Say "1/5 설치 폴더 확인: $dir" Green
+Say "1/6 설치 폴더 확인: $dir" Green
 
 # 2) 자동 재시작 예약(작업 스케줄러 'cysd')에 올바른 작업 폴더 지정
 $task = Get-ScheduledTask -TaskName 'cysd' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -42,15 +42,15 @@ if ($task) {
         $act.WorkingDirectory = $dir
         try {
             Set-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Action $task.Actions -ErrorAction Stop | Out-Null
-            Say '2/5 자동 재시작 예약에 올바른 폴더를 지정했어요.' Green
+            Say '2/6 자동 재시작 예약에 올바른 폴더를 지정했어요.' Green
         } catch {
-            Say ('2/5 [참고] 자동 재시작 예약은 고치지 못했어요: ' + $_.Exception.Message) Yellow
+            Say ('2/6 [참고] 자동 재시작 예약은 고치지 못했어요: ' + $_.Exception.Message) Yellow
         }
     } else {
-        Say '2/5 자동 재시작 예약은 이미 올바른 폴더예요.' Green
+        Say '2/6 자동 재시작 예약은 이미 올바른 폴더예요.' Green
     }
 } else {
-    Say '2/5 자동 재시작 예약은 없어요. 그대로 진행해요.' Green
+    Say '2/6 자동 재시작 예약은 없어요. 그대로 진행해요.' Green
 }
 
 # 3) 앱과 관리 프로그램(본부·부서 모두) 끄기
@@ -61,10 +61,33 @@ for ($i = 0; $i -lt 5 -and (CysdProcs); $i++) {
     Start-Sleep -Seconds 2
 }
 if (CysdProcs) {
-    Say '3/5 [중지] 관리 프로그램이 꺼지지 않아요. 컴퓨터를 다시 시작한 뒤 이 파일을 다시 실행해 주세요.' Red
+    Say '3/6 [중지] 관리 프로그램이 꺼지지 않아요. 컴퓨터를 다시 시작한 뒤 이 파일을 다시 실행해 주세요.' Red
     return
 }
-Say '3/5 앱과 관리 프로그램을 모두 껐어요.' Green
+Say '3/6 앱과 관리 프로그램을 모두 껐어요.' Green
+
+# 3-2) 저장된 기록 속 'System32 작업 폴더'를 내 폴더(홈)로 바꾸기 (원본은 .bak-cysrepair 로 백업)
+$homeEsc = $HOME.Replace('\', '\\')
+$pat = '(?i)("cwd"\s*:\s*")[a-z]:(?:\\\\|/)windows(?:(?:\\\\|/)[^"]*)?(")'
+$roots = @((Join-Path $env:LOCALAPPDATA 'cys'), (Join-Path $HOME '.cys')) | Where-Object { Test-Path $_ }
+$fixed = 0
+foreach ($r in $roots) {
+    Get-ChildItem -Path $r -Recurse -File -Include 'topology.json', 'desired_roster.json' -ErrorAction SilentlyContinue | ForEach-Object {
+        $f = $_.FullName
+        try {
+            $t = [System.IO.File]::ReadAllText($f)
+            $n = [regex]::Replace($t, $pat, ('${1}' + $homeEsc + '${2}'))
+            if ($n -ne $t) {
+                Copy-Item -LiteralPath $f -Destination ($f + '.bak-cysrepair') -Force
+                [System.IO.File]::WriteAllText($f, $n, (New-Object System.Text.UTF8Encoding $false))
+                $fixed++
+            }
+        } catch {
+            Say ('    [참고] 고치지 못한 파일: ' + $f) Yellow
+        }
+    }
+}
+Say "4/6 저장된 기록 속 System32 폴더를 고쳤어요 (파일 $fixed 개)." Green
 
 # 4) 관리 프로그램을 설치 폴더에서 켜기
 Start-Process -FilePath $cysd -WorkingDirectory $dir -WindowStyle Hidden
@@ -74,15 +97,15 @@ for ($i = 0; $i -lt 40; $i++) {
     if ([System.IO.Directory]::GetFiles('\\.\pipe\') -contains '\\.\pipe\cys') { $ok = $true; break }
 }
 if (-not $ok) {
-    Say '4/5 [주의] 관리 프로그램이 20초 안에 준비되지 않았어요. 앱이 다시 켜 줄 거예요.' Yellow
+    Say '5/6 [주의] 관리 프로그램이 20초 안에 준비되지 않았어요. 앱이 다시 켜 줄 거예요.' Yellow
 } else {
     $np = (CysdProcs | Select-Object -First 1).Id
-    Say "4/5 관리 프로그램을 올바른 폴더에서 켰어요 (새 번호: $np)." Green
+    Say "5/6 관리 프로그램을 올바른 폴더에서 켰어요 (새 번호: $np)." Green
 }
 
 # 5) 앱 켜기 (부서·칸은 앱이 자동으로 되살립니다)
 Start-Process -FilePath $app -WorkingDirectory $dir
-Say '5/5 CYSJavis 앱을 켰어요.' Green
+Say '6/6 CYSJavis 앱을 켰어요.' Green
 Say ''
 Say '=== 끝났어요! ===' Cyan
 Say '1~2분 기다리면 부서와 칸들이 자동으로 돌아와요.'
