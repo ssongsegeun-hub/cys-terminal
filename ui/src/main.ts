@@ -4144,6 +4144,24 @@ async function start() {
     }
   });
 
+  // 실행 중 부서 데몬 사망 → 백엔드 자동 재기동(revive_dept_on_dead_socket) 진행 가시화.
+  // 재기동된 부서는 콜드부트 auto-restore로 노드가 되살아나지만 surface id가 바뀌므로, 화면의
+  // 칸을 새 노드에 다시 붙이려면 ↻ 재시작(전 부서 복원)이 필요하다 — 그 안내를 띄운다.
+  await listen("dept-revived", (e) => {
+    const p = (e.payload ?? {}) as { dept?: string; phase?: string; detail?: string; socket?: string; socket_slug?: string };
+    const dept = p.dept ?? "부서";
+    if (p.phase === "start") {
+      stickyToast("dept-revive", "feed", "🔧 부서 데몬 자동 복구 중", `${dept} 데몬이 멈춰 있어 다시 켜는 중입니다…`);
+    } else if (p.phase === "done") {
+      dismissToast("dept-revive");
+      if (p.socket_slug && p.socket) socketForSlug.set(p.socket_slug, p.socket);
+      toast("watchdog", "✅ 부서 데몬 복구 완료", `${dept} 데몬을 다시 켰습니다. 칸이 응답하지 않으면 상단 ↻ 재시작을 눌러 칸을 새로 연결하세요.`);
+    } else if (p.phase === "error") {
+      dismissToast("dept-revive");
+      toast("health", "부서 데몬 복구 실패", `${dept}: ${p.detail ?? "재기동 실패"} — 상단 ↻ 재시작을 눌러 주세요.`);
+    }
+  });
+
   // (T4) init-pack 실패 등 backend update-error 가시화 — 이제껏 UI 리스너 부재로 침묵하던 갭 해소.
   await listen("update-error", (e) => {
     const msg = typeof e.payload === "string" ? e.payload : "업데이트 후 처리 중 오류가 발생했습니다.";

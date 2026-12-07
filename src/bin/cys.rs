@@ -1232,6 +1232,12 @@ fn task_has_restart_on_failure(task: &str) -> bool {
 /// 데몬을 분리 세션으로 기동 — CLI가 Ctrl-C로 죽어도 데몬은 살아남는다.
 fn spawn_detached_daemon(path: &std::path::Path) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new(path);
+    // 작업 폴더 고정: 호출자 cwd(예: 관리자 PowerShell의 C:\Windows\System32)를 물려받으면 데몬이
+    // 만드는 새 pane이 모두 그 폴더에서 시작한다(상대경로 붕괴). 앱 경로(ensure_daemon)와 같은 기준 —
+    // cysd 실행 파일이 있는 설치 폴더 — 로 고정한다.
+    if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -1300,6 +1306,16 @@ fn connect() -> Result<ConnStream, String> {
                         eprintln!("[cys] launchctl kickstart failed — falling back to sibling spawn");
                     }
                 }
+            }
+            // 부서(dept) 소켓은 CLI가 자동 기동하지 않는다 — 부서 데몬의 단일 진입점은 `cys-dept launch`
+            // (레지스트리·ACL·pack_dir·로그 시드). 부서 pane 안의 `cys` 명령이 데몬 다운을 만나 형제 cysd를
+            // 직접 띄우면, 레지스트리·로그 없이 호출자 cwd(예: C:\Users\<u>)를 물려받은 '유령 데몬'이
+            // 생겨 이후 UI 입력·닫기가 영구 실패한다(2026-12-07 Windows 실사고: 부서 pane 입력 전송 실패).
+            if cys::is_dept_socket(&cys::socket_path()) {
+                return Err(format!(
+                    "{first} (부서 데몬이 응답하지 않습니다 — 부서 데몬은 CLI가 자동 기동하지 않습니다. \
+                     앱을 다시 시작하거나 `cys-dept launch <부서명>`으로 복구하세요)"
+                ));
             }
             let Some(daemon) = sibling_daemon_path() else {
                 return Err(format!("{first} (no sibling cysd to autostart)"));
@@ -5549,6 +5565,22 @@ fn reinject_check_should_skip_bare_shell(entry: &Value) -> bool {
     !(agent_present && not_exited && agent_live)
 }
 
+/// 각성 핑 busy 게이트 기준(초): 최근 이 시간 안에 출력이 있었으면 '작업 중'으로 본다.
+const REINJECT_BUSY_IDLE_SECS: u64 = 15;
+
+/// check-path busy 게이트(순수 함수·단위테스트 대상). 에이전트가 작업 중(최근 출력 있음)이거나
+/// 데몬 배달 큐에 대기 메시지가 있으면 true(=각성 핑 보류). 작업 중인 에이전트에 핑을 쏘면
+/// 에이전트 CLI 입력 큐에 쌓이고(Queued), timeout 안에 ACK가 못 와 디렉티브 전문까지 재주입돼
+/// 핑·전문이 겹겹이 쌓인다(2026-12-07 Windows 실사고: 같은 핑 7회+ 누적). 핑만 미루고 실패로 보지 않는다.
+fn reinject_check_should_defer_busy(entry: &Value) -> bool {
+    let recent_output = entry["idle_secs"]
+        .as_u64()
+        .map(|s| s < REINJECT_BUSY_IDLE_SECS)
+        .unwrap_or(false);
+    let queued = entry["queue_depth"].as_u64().unwrap_or(0) > 0;
+    recent_output || queued
+}
+
 fn run_reinject(
     role: Option<String>,
     surface: Option<String>,
@@ -5570,6 +5602,19 @@ fn run_reinject(
             if reinject_check_should_skip_bare_shell(&entry) {
                 println!("빈 셸(라이브 에이전트 부재) — check reinject skip (surface:{sid})");
                 return Ok(());
+            }
+            // ── busy 게이트: 작업 중이면 조용해질 때까지 잠시(최대 20s) 기다리고, 그래도 바쁘면 핑도
+            // 전문 주입도 하지 않는다(누적 방지 — 다음 점검 때 재시도). 부활 직후 부팅 출력도 이 대기로 흡수.
+            let mut busy_entry = entry.clone();
+            let busy_deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(timeout.max(20));
+            while reinject_check_should_defer_busy(&busy_entry) {
+                if std::time::Instant::now() >= busy_deadline {
+                    println!("busy — ping deferred (surface:{sid}, 작업 중이라 핑 보류)");
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                busy_entry = surface_entry(sid)?;
             }
             // 마커를 핑 텍스트에 통째로 넣지 않는다 — 주입 텍스트의 터미널 에코가
             // wait_for에 매칭되는 false ACK(자기-에코 오탐)를 차단 (토큰 분리 조합 지시)
@@ -9388,5 +9433,17 @@ mod tests {
         // agent 등록됐으나 아직 미관측(agent_alive=false) → skip.
         let unseen = json!({"agent": "claude", "exited": false, "agent_alive": false});
         assert!(reinject_check_should_skip_bare_shell(&unseen), "미관측 agent인데 진행");
+    }
+
+    #[test]
+    fn reinject_check_defers_when_agent_busy() {
+        let busy = json!({"idle_secs": 3, "queue_depth": 0});
+        assert!(reinject_check_should_defer_busy(&busy), "출력 중인데 핑 발사");
+        let queued = json!({"idle_secs": 120, "queue_depth": 2});
+        assert!(reinject_check_should_defer_busy(&queued), "큐 대기 중인데 핑 발사");
+        let quiet = json!({"idle_secs": 60, "queue_depth": 0});
+        assert!(!reinject_check_should_defer_busy(&quiet), "조용한데 핑 보류");
+        let legacy = json!({});
+        assert!(!reinject_check_should_defer_busy(&legacy), "필드 없는 구 데몬은 기존 동작 유지");
     }
 }

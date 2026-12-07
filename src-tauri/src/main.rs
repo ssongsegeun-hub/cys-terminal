@@ -417,16 +417,93 @@ fn ime_debug_enabled() -> bool {
 }
 
 #[tauri::command]
-async fn send_input(socket: Option<String>, surface_id: u64, data: String) -> Result<(), String> {
+async fn send_input(
+    app: AppHandle,
+    socket: Option<String>,
+    surface_id: u64,
+    data: String,
+) -> Result<(), String> {
     // human=true: T3-13 타이핑 가드의 신호 — UI 키 입력을 '사람'으로 표시해
     // 원격 주입이 사람의 미완성 입력을 오염시키지 못하게 한다
+    let sock = resolve_socket(&socket);
     rpc_on(
-        &resolve_socket(&socket),
+        &sock,
         "surface.send_text",
         json!({"surface_id": surface_id, "text": data, "quiet": true, "human": true}),
     )
     .await
     .map(|_| ())
+    .map_err(|e| revive_dept_on_dead_socket(&app, &sock, e))
+}
+
+/// 연결 실패가 '데몬 부재'(파이프/소켓 없음)인가 — connect_to의 오류 접두 + OS 오류 2(ENOENT/
+/// ERROR_FILE_NOT_FOUND) 또는 ECONNREFUSED(61/111). 231(busy)·타임아웃은 데몬 생존이므로 제외.
+fn is_daemon_absent_error(e: &str) -> bool {
+    e.starts_with("cannot connect to cysd")
+        && (e.contains("os error 2)") || e.contains("os error 61)") || e.contains("os error 111)"))
+}
+
+/// 같은 부서 재기동 시도 간 최소 간격 — 입력 연타가 cys-dept launch를 폭주시키지 않게.
+const DEPT_REVIVE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+static DEPT_REVIVE_LAST: std::sync::OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+/// 실행 중 부서 데몬이 죽은 것을 UI 입력이 처음 발견하면, 그 부서를 정식 경로(launch_dept_daemon =
+/// `cys-dept launch`)로 백그라운드 재기동한다. 지금까지는 앱 시작 시 워크스페이스 복원에서만 죽은
+/// 부서를 되살려, 실행 중에 부서 데몬이 죽으면 그 부서 pane의 입력·닫기가 앱 재시작 전까지
+/// "cannot connect to cysd pipe … (os error 2)"로 영구 실패했다(2026-12-07 Windows 실사고).
+/// - 부서 소켓 + 데몬 부재 오류일 때만 동작(본부는 ensure_daemon 소관).
+/// - 레지스트리 미등록·삭제-의도 묘비 부서는 되살리지 않는다(시작 시 복원과 같은 게이트).
+/// - 재기동된 데몬은 콜드부트 auto-restore로 노드를 되살리고(surface id가 바뀜), UI는
+///   `dept-revived` 이벤트로 사용자에게 알린다. 원래 입력은 재전송하지 않는다(대상 surface가 바뀜).
+/// 반환: UI에 보일 오류 메시지(원 오류 + 안내).
+fn revive_dept_on_dead_socket(app: &AppHandle, socket: &std::path::Path, err: String) -> String {
+    if !cys::is_dept_socket(socket) || !is_daemon_absent_error(&err) {
+        return err;
+    }
+    let Some(name) = dept_name_from_socket(&socket.to_string_lossy()) else {
+        return err;
+    };
+    {
+        let map = DEPT_REVIVE_LAST.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut g = map.lock().unwrap();
+        if let Some(t) = g.get(&name) {
+            if t.elapsed() < DEPT_REVIVE_COOLDOWN {
+                return format!("{err} — 부서 데몬 재기동 진행 중({name}), 잠시 후 다시 시도하세요");
+            }
+        }
+        g.insert(name.clone(), std::time::Instant::now());
+    }
+    let app2 = app.clone();
+    let n = name.clone();
+    tauri::async_runtime::spawn(async move {
+        // 레지스트리 등록 부서만 · 묘비 부서 제외(시작 시 복원 게이트와 동일).
+        let registered = list_depts()
+            .ok()
+            .and_then(|reg| reg.get("depts").and_then(|d| d.as_object()).map(|d| d.contains_key(&n)))
+            .unwrap_or(false);
+        let tombstoned = dept_tombstones()
+            .await
+            .map(|t| t.iter().any(|x| x == &n))
+            .unwrap_or(false);
+        if !registered || tombstoned {
+            return;
+        }
+        let _ = app2.emit("dept-revived", json!({"dept": n, "phase": "start"}));
+        match launch_dept_daemon(app2.clone(), n.clone()).await {
+            Ok(info) => {
+                let _ = app2.emit(
+                    "dept-revived",
+                    json!({"dept": n, "phase": "done", "socket": info.get("socket"),
+                           "socket_slug": info.get("socket_slug")}),
+                );
+            }
+            Err(e) => {
+                let _ = app2.emit("dept-revived", json!({"dept": n, "phase": "error", "detail": e}));
+            }
+        }
+    });
+    format!("{err} — 부서 데몬({name})이 멈춰 있어 자동으로 다시 켜는 중입니다")
 }
 
 /// 클립보드 이미지 붙여넣기(F): base64 이미지를 임시 파일로 저장하고 절대경로를 반환한다.
@@ -1026,9 +1103,17 @@ fn spawn_org_restore(app: AppHandle) {
 /// D5/P1: UI 발 키 전송 — surface.send_key RPC 래퍼. send_input(send_text)과 달리 Return 등 키 전송 가능.
 /// human 플래그 미사용(데몬 send_key 핸들러는 전부 프로그램 경로 — 읽지 않음).
 #[tauri::command]
-async fn send_key(socket: Option<String>, surface_id: u64, key: String) -> Result<(), String> {
-    rpc_on(&resolve_socket(&socket), "surface.send_key",
-        json!({"surface_id": surface_id, "key": key})).await.map(|_| ())
+async fn send_key(
+    app: AppHandle,
+    socket: Option<String>,
+    surface_id: u64,
+    key: String,
+) -> Result<(), String> {
+    let sock = resolve_socket(&socket);
+    rpc_on(&sock, "surface.send_key", json!({"surface_id": surface_id, "key": key}))
+        .await
+        .map(|_| ())
+        .map_err(|e| revive_dept_on_dead_socket(&app, &sock, e))
 }
 
 /// D5/SB-1: 스킬 버튼 보드 카탈로그 읽기(pack/board-catalog.json) — 정적 파일 read(데몬 무변경).
@@ -1400,6 +1485,11 @@ async fn ensure_daemon() -> Result<(), String> {
         _ => std::path::PathBuf::from(daemon_name), // fall back to PATH
     };
     let mut command = std::process::Command::new(&program);
+    // 작업 폴더 고정(CLI spawn_detached_daemon과 같은 기준): 앱이 셸(예: 관리자 PowerShell의
+    // C:\Windows\System32)에서 실행돼도 데몬·새 pane이 그 폴더를 물려받지 않게 설치 폴더로 고정한다.
+    if let Some(dir) = exe_dir.as_ref().filter(|d| d.is_dir()) {
+        command.current_dir(dir);
+    }
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
