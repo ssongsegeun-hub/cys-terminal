@@ -53,18 +53,39 @@ if ($task) {
     Say '2/6 자동 재시작 예약은 없어요. 그대로 진행해요.' Green
 }
 
-# 3) 앱과 관리 프로그램(본부·부서 모두) 끄기
-Get-Process -Name 'cys-app' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# 3) 앱과 관리 프로그램(본부·부서 모두) 끄기 — 딸린 프로그램까지 통째로(트리) 끕니다.
+#    관리 프로그램만 끄면 그 아래에서 돌던 직원(claude·codex·gemini)이 고아로 남아, 그들이 부르는
+#    `cys` 명령이 관리 프로그램을 곧바로 다시 켜 버립니다. 그래서 직원과 `cys` 명령도 함께 정리합니다.
+function KillTreeByName([string]$exe) { & taskkill.exe /F /T /IM $exe 2>$null | Out-Null }
+function KillOrphanAgents {
+    $all = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+    $alive = @{}
+    foreach ($q in $all) { $alive[[int]$q.ProcessId] = $true }
+    $names = @('claude.exe', 'codex.exe', 'gemini.exe', 'node.exe', 'bash.exe', 'python.exe', 'python3.exe')
+    foreach ($q in $all) {
+        if ($names -contains $q.Name.ToLower() -and -not $alive.ContainsKey([int]$q.ParentProcessId) -and
+            ("$($q.CommandLine)" -match '(?i)claude|codex|gemini|cys|javis')) {
+            Stop-Process -Id $q.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+KillTreeByName 'cys-app.exe'
 Start-Sleep -Seconds 1
-for ($i = 0; $i -lt 5 -and (CysdProcs); $i++) {
-    CysdProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+for ($i = 0; $i -lt 6 -and (CysdProcs); $i++) {
+    foreach ($q in @(CysdProcs)) { & taskkill.exe /F /T /PID $q.Id 2>$null | Out-Null }
+    KillTreeByName 'cys.exe'
+    KillOrphanAgents
     Start-Sleep -Seconds 2
 }
 if (CysdProcs) {
-    Say '3/6 [중지] 관리 프로그램이 꺼지지 않아요. 컴퓨터를 다시 시작한 뒤 이 파일을 다시 실행해 주세요.' Red
+    Say '3/6 [중지] 관리 프로그램이 꺼지지 않아요. 아래 목록을 캡처해서 보내 주세요.' Red
+    Get-CimInstance Win32_Process -Filter "Name like 'cysd%'" | ForEach-Object {
+        $par = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.ParentProcessId)" -ErrorAction SilentlyContinue
+        Say ("    cysd 번호 {0} / 부모: {1} ({2})" -f $_.ProcessId, $par.Name, $_.ParentProcessId) Yellow
+    }
     return
 }
-Say '3/6 앱과 관리 프로그램을 모두 껐어요.' Green
+Say '3/6 앱과 관리 프로그램, 딸린 직원들을 모두 껐어요.' Green
 
 # 3-2) 저장된 기록 속 'System32 작업 폴더'를 내 폴더(홈)로 바꾸기 (원본은 .bak-cysrepair 로 백업)
 $homeEsc = $HOME.Replace('\', '\\')
