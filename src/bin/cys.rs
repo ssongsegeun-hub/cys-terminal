@@ -4394,10 +4394,27 @@ fn run_todo_path() -> i32 {
 /// 근거: launchd/Finder 상속으로 루트에서 태어난 노드·roster 오염 실사고(2026-07-15).
 fn sanitize_launch_cwd(cwd: String) -> String {
     let trimmed = cwd.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.ends_with(':')) {
+    if trimmed.is_empty()
+        || (trimmed.len() == 2 && trimmed.ends_with(':'))
+        || is_windows_system_dir(trimmed)
+    {
         return cys::home_dir().to_string_lossy().into_owned();
     }
     cwd
+}
+
+/// Windows 시스템 폴더(`X:\Windows` 와 그 하위 — System32·SysWOW64 등)인가. 순수 함수 — 회귀 핀.
+/// 작업 스케줄러(WorkingDirectory 미지정)·관리자 PowerShell 이 띄운 cysd 는 `C:\Windows\System32` 를
+/// 물려받고, 그 데몬에서 태어난 노드의 cwd 가 phoenix roster·topology 에 "진실"로 영속돼 이후 모든
+/// 복원이 System32 에서 다시 태어났다(2026-12-07 Windows 실사고 — 루트 "/" 오염과 같은 계열).
+/// 시스템 폴더는 이 제품에서 워크플로우 폴더일 수 없으므로 루트와 같이 home 으로 교정한다.
+fn is_windows_system_dir(path: &str) -> bool {
+    let p = path.replace('/', "\\").to_ascii_lowercase();
+    let b = p.as_bytes();
+    if b.len() < 10 || !b[0].is_ascii_alphabetic() || &p[1..10] != ":\\windows" {
+        return false;
+    }
+    p.len() == 10 || p.as_bytes()[10] == b'\\'
 }
 
 fn run_launch_agent(role: &str, agent: &str, cwd: Option<String>) -> i32 {
@@ -7386,6 +7403,14 @@ mod tests {
         assert_eq!(sanitize_launch_cwd("/Users/x".into()), "/Users/x");
         assert_eq!(sanitize_launch_cwd("/Users/x/".into()), "/Users/x/");
         assert_eq!(sanitize_launch_cwd("C:\\work".into()), "C:\\work");
+        // Windows 시스템 폴더 오염(작업 스케줄러·관리자 셸 기동 데몬) → home 교정.
+        assert_eq!(sanitize_launch_cwd("C:\\Windows\\system32".into()), home);
+        assert_eq!(sanitize_launch_cwd("c:/WINDOWS/System32/".into()), home);
+        assert_eq!(sanitize_launch_cwd("D:\\Windows".into()), home);
+        assert_eq!(sanitize_launch_cwd("C:\\Windows\\SysWOW64".into()), home);
+        // 이름만 비슷한 사용자 폴더는 건드리지 않는다.
+        assert_eq!(sanitize_launch_cwd("C:\\WindowsApps2".into()), "C:\\WindowsApps2");
+        assert_eq!(sanitize_launch_cwd("C:\\Users\\x\\Windows".into()), "C:\\Users\\x\\Windows");
     }
 
     // pack-update·compose 통합테스트는 동일 전역 env(ENV_PACK_DIR/ENV_CONFIG_DIR/ENV_SOCKET)를
