@@ -1154,6 +1154,14 @@ fn current_user_id() -> Option<String> {
 #[cfg(windows)]
 fn cysd_task_xml(daemon: &std::path::Path, user_id: &str) -> String {
     let cmd = xml_escape(&daemon.display().to_string());
+    // WorkingDirectory 명시: 생략하면 작업 스케줄러가 %windir%\System32 에서 cysd 를 띄워, 로그온·
+    // RestartOnFailure 재기동 때마다 새 pane 이 모두 System32 에서 시작한다(2026-12-07 Windows 실사고).
+    let workdir = xml_escape(
+        &daemon
+            .parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default(),
+    );
     let uid = xml_escape(user_id);
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -1199,6 +1207,7 @@ fn cysd_task_xml(daemon: &std::path::Path, user_id: &str) -> String {
   <Actions Context="Author">
     <Exec>
       <Command>{cmd}</Command>
+      <WorkingDirectory>{workdir}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>"#
